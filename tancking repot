@@ -1,0 +1,1430 @@
+' ============================================================
+' 修复版 MatchFill_AllSourceColSupportMerge_FixErr9_v2
+' 修复漏洞清单：
+'  1. Find 格式bug → 改用 FindRowNormalized（CleanTxt 归一化 + 数组遍历）
+'  2. 入仓重复key没去重 → dictInUnique 去重，主循环只处理唯一key
+'  3. 全局没用到出仓key → 分层处理：出仓表用全部入仓唯一key，ADC/OutHK只用出入仓交集key
+'  4. ADC B列自身有重复key → 全部同key行统一更新 + 多余行标红 + 日志记录
+'  5. OutHK T/U列强制覆盖 → 改为「空才写 + 出入仓LN号一致才覆盖」
+'  6. OutHK BB列(LN号)用入仓单独值 → 改为出入仓LN号一致才写入
+'  7. ADC Y列被X列无条件覆盖bug → 加 IsEmpty 保护
+' ============================================================
+
+' ---------- 模块级共享变量 ----------
+' 变更日志集合：辅助 Sub LogFieldChange 写入，主 Sub 末尾读取写日志表
+' 两个 Sub 共享同一个模块级变量，各自 Set New Collection 初始化
+Private colChangeLog As Collection
+
+' ---------- 原有辅助函数（勿删） ----------
+
+'通用函数：传入单元格，返回合并首格的值；同时返回是否为合并取值标记
+Private Function GetMergedCellValue(rng As Range, ByRef IsMerged As Boolean) As Variant
+    IsMerged = False
+    If rng Is Nothing Then
+        GetMergedCellValue = ""
+        Exit Function
+    End If
+    If rng.MergeArea.Cells.Count > 1 Then
+        IsMerged = True
+        GetMergedCellValue = rng.MergeArea.Cells(1).Value
+    Else
+        GetMergedCellValue = rng.Value
+    End If
+End Function
+
+Private Function CleanTxt(s As Variant) As String
+    If IsEmpty(s) Or IsNull(s) Then
+        CleanTxt = ""
+    Else
+        Dim tmp As String
+        tmp = CStr(s)
+        tmp = Replace(tmp, Chr(160), " ")
+        tmp = Replace(tmp, Chr(10), " ")
+        tmp = Replace(tmp, Chr(13), " ")
+        tmp = Trim(tmp)
+        CleanTxt = tmp
+    End If
+End Function
+
+Private Function TrimLastLetter(s As String) As String
+    Dim i As Long
+    If s = "" Then
+        TrimLastLetter = ""
+        Exit Function
+    End If
+    i = Len(s)
+    Do While i >= 1 And Mid(s, i, 1) Like "[A-Za-z]"
+        i = i - 1
+    Loop
+    If i <= 0 Then
+        TrimLastLetter = ""
+    Else
+        TrimLastLetter = Left(s, i)
+    End If
+End Function
+
+'通用：弹出 Excel 文件选择框；用户点"取消"返回空字符串，否则返回所选完整路径
+Private Function PickExcelFile(TitleText As String, Optional initDir As String = "") As String
+    Dim dlg As Object
+    Set dlg = Application.FileDialog(1)   '1 = msoFileDialogOpen
+    dlg.Title = TitleText
+    dlg.AllowMultiSelect = False
+    If initDir <> "" Then dlg.InitialFileName = initDir
+    dlg.Filters.Clear
+    dlg.Filters.Add "Excel 文件 (*.xlsx; *.xls; *.xlsm)", "*.xlsx;*.xls;*.xlsm"
+    If dlg.Show = -1 Then
+        PickExcelFile = dlg.SelectedItems(1)
+    Else
+        PickExcelFile = ""
+    End If
+End Function
+
+' ---------- 新增辅助函数：从文件名提取 "年-月" ----------
+' 例："2026年11月loading明细.xlsx" → "2026-11"
+' 例："12月月度汇总.xlsx" → "12"
+' 例："abc.xlsx" → ""（找不到返回空）
+Private Function GetMonthKeyFromName(fileName As String) As String
+    Dim i As Long, j As Long, k As Long
+    Dim yearPart As String, monthPart As String
+    yearPart = ""
+    monthPart = ""
+    
+    ' 1. 去掉扩展名（.xlsx / .xlsm / .xls）
+    i = InStrRev(fileName, ".")
+    If i > 0 Then fileName = Left(fileName, i - 1)
+    
+    ' 2. 找 "年" 字前面的 4 位数字 → 年份
+    i = InStr(fileName, "年")
+    If i > 4 Then
+        If IsNumeric(Mid(fileName, i - 4, 4)) Then
+            yearPart = Mid(fileName, i - 4, 4)
+        End If
+    End If
+    
+    ' 3. 找 "月" 字前面的 1~2 位数字 → 月份
+    j = InStr(fileName, "月")
+    If j > 1 Then
+        k = j - 1
+        Do While k >= 1 And IsNumeric(Mid(fileName, k, 1))
+            k = k - 1
+        Loop
+        monthPart = Mid(fileName, k + 1, j - k - 1)
+        If monthPart <> "" And IsNumeric(monthPart) Then
+            monthPart = CStr(CLng(monthPart))   ' 去掉前导0，如 "09" → "9"
+        End If
+    End If
+    
+    If yearPart <> "" And monthPart <> "" Then
+        GetMonthKeyFromName = yearPart & "-" & monthPart
+    ElseIf monthPart <> "" Then
+        GetMonthKeyFromName = monthPart
+    Else
+        GetMonthKeyFromName = ""
+    End If
+End Function
+
+
+' ============================================================
+' 【变更日志辅助系统】
+'   目的：Update 分支里只有真修改了字段才写 AG/BD 标记，
+'         并在 Coach 文件里生成【变更明细日志】工作表，
+'         列出"哪张表哪行哪列 从什么值改成了什么值"。
+' ============================================================
+
+' 辅助：记录一个字段变更到 colChangeLog 集合
+' 参数：表名(ADC/OutHK)、行号、主键、列字母、字段中文名、旧值、新值
+Private Sub LogFieldChange(ByVal tableName As String, ByVal rowNum As Long, _
+                           ByVal keyVal As String, ByVal colLetter As String, _
+                           ByVal colName As String, ByVal oldVal As Variant, ByVal newVal As Variant)
+    Dim oldS As String, newS As String
+    oldS = CStr(oldVal): If oldS = "" Or oldS = "0" Then oldS = "(空)"
+    newS = CStr(newVal): If newS = "" Or newS = "0" Then newS = "(空)"
+    If IsEmpty(oldVal) Then oldS = "(空)"
+    If IsEmpty(newVal) Then newS = "(空)"
+    If oldS <> newS Then
+        colChangeLog.Add tableName & "|" & rowNum & "|" & keyVal & "|" & _
+                        colLetter & "(" & colName & ")|" & oldS & " → " & newS
+    End If
+End Sub
+
+' ---------- 新增辅助函数：归一化匹配 ----------
+' 在指定列中查找 keyVal，返回第一个匹配行号；找不到返回 0
+' 关键点：对目标单元格值也做 CleanTxt 归一化，彻底规避格式/类型差异
+Private Function FindRowNormalized(ws As Worksheet, colLetter As String, ByVal keyVal As String) As Long
+    Dim lastR As Long, r As Long
+    Dim arr As Variant, v As String
+    FindRowNormalized = 0
+
+    lastR = ws.Cells(ws.Rows.Count, colLetter).End(xlUp).Row
+    If lastR < 1 Then Exit Function
+
+    arr = ws.Range(colLetter & "1:" & colLetter & lastR).Value   ' 一次性读数组
+
+    For r = 1 To UBound(arr, 1)
+        If Not IsEmpty(arr(r, 1)) Then
+            v = CleanTxt(CStr(arr(r, 1)))
+            If v = keyVal Then
+                FindRowNormalized = r
+                Exit Function
+            End If
+        End If
+    Next r
+End Function
+
+' ---------- 新增辅助函数：找出所有同key行号 ----------
+' 返回 Collection，包含 ws.colLetter 列中所有值=keyVal 的行号
+Private Function FindAllRowsNormalized(ws As Worksheet, colLetter As String, ByVal keyVal As String) As Collection
+    Dim lastR As Long, r As Long
+    Dim arr As Variant, v As String
+    Set FindAllRowsNormalized = New Collection
+
+    lastR = ws.Cells(ws.Rows.Count, colLetter).End(xlUp).Row
+    If lastR < 1 Then Exit Function
+
+    arr = ws.Range(colLetter & "1:" & colLetter & lastR).Value
+
+    For r = 1 To UBound(arr, 1)
+        If Not IsEmpty(arr(r, 1)) Then
+            v = CleanTxt(CStr(arr(r, 1)))
+            If v = keyVal Then
+                FindAllRowsNormalized.Add r
+            End If
+        End If
+    Next r
+End Function
+
+' ---------- 主修复版 Sub ----------
+Private Sub MatchFill_AllSourceColSupportMerge_FixErr9_v2()
+    Dim strFile_Out As String, strFile_In As String, strFile_Coach As String
+    Dim wbOut As Workbook, wbIn As Workbook, wbCoach As Workbook
+    Dim wsTrack As Worksheet, wsTrackIn As Worksheet
+    Dim wsADC As Worksheet, wsOutHK As Worksheet
+    Dim wsLog As Worksheet
+    Dim lastRowIn As Long, lastRowOut As Long, lastRowADC As Long, lastRowHK As Long
+    Dim keyVal As Variant   ' Variant 才能被 For Each 遍历 Dictionary.Keys
+    Dim lastR As Long
+    Dim dictInUnique As Object       ' 入仓去重后的唯一key → 首次出现的入仓行号
+    Dim dictOutKeys As Object        ' 出仓表所有key → 存在标记
+    Dim dictIntersect As Object      ' 出入仓交集key（仅AB为空的入仓key）
+    Dim dictIntersectCoach As Object ' Coach专用交集（入仓所有key ∩ 出仓key，不管AB列）
+    Dim dictInAllKeys As Object      ' Coach专用：入仓所有有效key，不管AB列
+    Dim dictInRawCnt As Object       ' 入仓原始key计数（用于警告和日志）
+    Dim arrInA() As Variant, arrOutA() As Variant
+    Dim i As Long, r As Long
+    Dim warnText As String
+    Dim trackVVal As Variant, trackKVal As Variant
+    Dim AnyMergeFlag As Boolean, tmpIsMerge As Boolean
+    Dim vB As Variant, vC As Variant, vD As Variant, vE As Variant, vF As Variant
+    Dim vG As Variant, vH As Variant, vI As Variant, vJ As Variant
+    Dim vX As Variant, vW As Variant, vAA As Variant
+    Dim initDir As String
+    Dim aeVal As Variant
+    Dim afCellText As String, bcCellText As String
+    Dim posTilde As Long, tildeRightPart As String
+    Dim dtS As Date, dtX As Date
+    Dim concatV As String
+    Dim rawText As String, cutText As String
+    Dim rawK As String, cutK As String
+    Dim outLNV As Variant, inLNV As Variant
+    
+    ' ADC 重复key标红用
+    Dim colDupRows As Collection, dupRow As Variant
+    
+    ' 变更日志（colChangeLog 已在模块顶部声明为模块级共享变量，这里用 changeItem 遍历即可）
+    Dim changeItem As Variant
+    
+    ' 变更日志比对计数器 + 所有快照旧值变量（全部集中在顶部声明，彻底消除块内Dim作用域问题）
+    Dim oldLogCount As Long, oldLogCountHK As Long
+    ' ADC 快照变量
+    Dim oldG As Variant, oldI As Variant, oldJ As Variant, oldK As Variant
+    Dim oldL As Variant, oldM As Variant, oldN As Variant, oldAE As Variant
+    Dim oldAF As Variant, oldAI As Variant
+    Dim oldS As Variant, oldU As Variant, oldW As Variant, oldY As Variant
+    Dim oldC As Variant, oldD As Variant, oldE As Variant, oldF As Variant
+    Dim oldH As Variant, oldO As Variant
+    ' OutHK 快照变量（OutHK 独有的；oldH/oldI/oldJ/oldK/oldL/oldM/oldN/oldO/oldU/oldC/oldE/oldG 复用上面ADC组的声明）
+    Dim oldB As Variant, oldBB As Variant, oldT As Variant, oldP As Variant
+    Dim oldBC As Variant, oldF2 As Variant, oldBG As Variant
+    
+    ' 计数器
+    Dim cntTrackUpdate As Long, cntTrackAdd As Long
+    Dim cntADCUpdate As Long, cntADCAdd As Long, cntADCDupMarked As Long
+    Dim cntHKUpdate As Long, cntHKAdd As Long
+    Dim cntInDup As Long              ' 入仓原始重复key数
+    
+    Const WarnMsgDup As String = "警告：该主键在入仓表存在多条重复记录"
+    Const WarnMsgMerge As String = "【存在合并单元格取值】"
+    
+    ' ========== 弹窗依次选择三个工作簿 ==========
+    initDir = ThisWorkbook.Path
+    If initDir <> "" Then initDir = initDir & "\"
+    strFile_Out = PickExcelFile("【1/3】请选择出仓表（写入子表：提送货运输进度追踪）", initDir)
+    If strFile_Out = "" Then Exit Sub
+    strFile_In = PickExcelFile("【2/3】请选择入仓表（读取数据源：提送货运输进度追踪入）", initDir)
+    If strFile_In = "" Then Exit Sub
+    strFile_Coach = PickExcelFile("【3/3】请选择 Coach Tracking report (from ADC to customer  )--by MCL", initDir)
+    If strFile_Coach = "" Then Exit Sub
+    
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.Calculation = xlCalculationManual
+    
+    On Error GoTo ErrCatch
+    
+    Set wbOut = Workbooks.Open(fileName:=strFile_Out)
+    Set wbIn = Workbooks.Open(fileName:=strFile_In)
+    Set wbCoach = Workbooks.Open(fileName:=strFile_Coach)
+    
+    '==== 工作表名称校验 ====
+    On Error Resume Next
+    Set wsTrack = wbOut.Sheets("提送货运输进度追踪")
+    Set wsTrackIn = wbIn.Sheets("提送货运输进度追踪入")
+    Set wsADC = wbCoach.Sheets("ADC--QHW-Customer")
+    Set wsOutHK = wbCoach.Sheets("Outbound to HK")
+    On Error GoTo ErrCatch
+    
+    If wsTrack Is Nothing Then MsgBox "出仓文件缺少工作表：提送货运输进度追踪": GoTo CloseAll
+    If wsTrackIn Is Nothing Then MsgBox "入仓文件缺少工作表：提送货运输进度追踪入": GoTo CloseAll
+    If wsADC Is Nothing Then MsgBox "Coach模板缺少工作表：ADC--QHW-Customer": GoTo CloseAll
+    If wsOutHK Is Nothing Then MsgBox "Coach模板缺少工作表：Outbound to HK": GoTo CloseAll
+    
+    ' ============================================================
+    ' 【AB列处理时间戳机制】（替换了之前的"文件名跨月判断"）
+    '   入仓表 AB 列为空 → 未处理过 → 当前新增数据 → 本次运行
+    '   入仓表 AB 列有时间 → 上次已处理过 → 跳过，不再灌进出仓表
+    '   处理完后把本次处理过的入仓行 AB 列写入 Now()，下次自动跳过
+    '   （手动清空 AB 列可强制让该行下次重新处理）
+    '   这个机制天然解决跨月问题：11月处理过的记录AB都有时间，
+    '   12月新入的AB为空 → 跨月跑时只把12月新增的塞进12月出仓
+    ' ============================================================
+    
+    ' ============================================================
+    ' 【预处理层】读入仓去重唯一key（仅AB列为空的）、读出仓key、取交集
+    ' ============================================================
+    
+    ' ---- 1. 入仓表：读A列+AB列 → 去重 → dictInUnique（仅取AB为空的待处理行） ----
+    lastRowIn = wsTrackIn.Cells(wsTrackIn.Rows.Count, "A").End(xlUp).Row
+    If lastRowIn < 2 Then
+        MsgBox "入仓表A列无数据！", vbExclamation
+        GoTo CloseAll
+    End If
+    
+    Set dictInUnique = CreateObject("Scripting.Dictionary")
+    Set dictInRawCnt = CreateObject("Scripting.Dictionary")
+    Set dictInAllKeys = CreateObject("Scripting.Dictionary")   ' Coach 专用：入仓所有key，不管AB列
+    
+    ' 同时读 A 列和 AB 列（一次性读大数组，比逐单元格快得多）
+    Dim arrInA_AB As Variant
+    arrInA_AB = wsTrackIn.Range("A2:AB" & lastRowIn).Value   ' A=key(第1列), AB=处理时间(第28列)
+    
+    Dim arrRowsToStamp As Collection
+    Set arrRowsToStamp = New Collection   ' 收集本次处理过的入仓行号，最后统一打时间戳
+    Set colChangeLog = New Collection     ' 收集本次所有字段变更明细（用于判断真更新 + 写变更日志）
+    
+    For i = 1 To UBound(arrInA_AB, 1)
+        keyVal = CleanTxt(CStr(arrInA_AB(i, 1)))   ' A列 key
+        ' 跳过空值和 Loading 行
+        If keyVal <> "" And InStr(1, keyVal, "Loading", vbTextCompare) = 0 Then
+            ' 【Coach 专用】所有有效入仓key（不管AB列）都进 dictInAllKeys
+            If Not dictInAllKeys.Exists(keyVal) Then
+                dictInAllKeys.Add keyVal, i + 1   ' 存首次出现的行号
+            End If
+            
+            ' 【出仓表专用】只取 AB 为空的
+            Dim abVal As Variant
+            abVal = arrInA_AB(i, 28)
+            If IsEmpty(abVal) Or CStr(abVal) = "" Then
+                ' AB 为空 → 待处理新增数据
+                If Not dictInUnique.Exists(keyVal) Then
+                    dictInUnique.Add keyVal, i + 1   ' 存首次出现的入仓行号（i+1=Excel行号）
+                End If
+                dictInRawCnt(keyVal) = dictInRawCnt(keyVal) + 1
+                arrRowsToStamp.Add i + 1   ' 记录本次要处理的入仓行号（含同key重复行，都要打时间戳）
+            End If
+        End If
+    Next i
+    
+    ' 如果没有待处理的新数据（出仓表维度），但 Coach 还能处理
+    If dictInUnique.Count = 0 Then
+        ' 出仓表没东西灌，但 Coach 表可能还能跑（出入仓交集）
+        ' 先算出仓表key
+        Dim dictOutKeys2 As Object
+        Set dictOutKeys2 = CreateObject("Scripting.Dictionary")
+        Dim lastRowOut2 As Long
+        lastRowOut2 = wsTrack.Cells(wsTrack.Rows.Count, "A").End(xlUp).Row
+        If lastRowOut2 >= 2 Then
+            Dim arrOutA2 As Variant
+            arrOutA2 = wsTrack.Range("A2:A" & lastRowOut2).Value
+            Dim ii As Long
+            For ii = 1 To UBound(arrOutA2, 1)
+                Dim kk As Variant
+                kk = CleanTxt(CStr(arrOutA2(ii, 1)))
+                If kk <> "" Then dictOutKeys2(kk) = True
+            Next ii
+        End If
+        ' 检查 Coach 有没有交集
+        Dim dictIntersectCoach2 As Object
+        Set dictIntersectCoach2 = CreateObject("Scripting.Dictionary")
+        For Each kk In dictInAllKeys.Keys
+            If dictOutKeys2.Exists(kk) Then dictIntersectCoach2.Add kk, True
+        Next kk
+        
+        If dictIntersectCoach2.Count = 0 Then
+            MsgBox "入仓表 AB 列全部已有处理时间（出仓表无新数据）" & vbCrLf & _
+                   "且入仓出仓无交集（Coach 也无需处理）。" & vbCrLf & vbCrLf & _
+                   "（如需强制重跑出仓表，手动清空入仓表对应行的 AB 列即可）", vbInformation
+            GoTo CloseAll
+        Else
+            ' Coach 有交集 → 跳过出仓表处理，直接进 Coach 处理
+            MsgBox "入仓表 AB 列全部已有处理时间，出仓表本次不更新。" & vbCrLf & _
+                   "但检测到 Coach 有 " & dictIntersectCoach2.Count & " 条交集key需要处理，继续运行...", vbInformation
+            Set dictInUnique = CreateObject("Scripting.Dictionary")   ' 清空，让出仓循环自然跳过
+        End If
+    End If
+    
+    ' 统计入仓自身重复key数（仅待处理的新增数据里的重复）
+    cntInDup = 0
+    For Each keyVal In dictInRawCnt.Keys
+        If dictInRawCnt(keyVal) > 1 Then cntInDup = cntInDup + 1
+    Next keyVal
+    
+    ' ---- 2. 出仓表：读A列 → dictOutKeys ----
+    lastRowOut = wsTrack.Cells(wsTrack.Rows.Count, "A").End(xlUp).Row
+    Set dictOutKeys = CreateObject("Scripting.Dictionary")
+    
+    If lastRowOut >= 2 Then
+        arrOutA = wsTrack.Range("A2:A" & lastRowOut).Value
+        For i = 1 To UBound(arrOutA, 1)
+            keyVal = CleanTxt(CStr(arrOutA(i, 1)))
+            If keyVal <> "" Then dictOutKeys(keyVal) = True
+        Next i
+    End If
+    
+    ' ---- 3. 【两套独立交集】----
+    ' dictIntersect = dictInUnique ∩ dictOutKeys → 出仓表处理完后，Coach 也用这个（出仓表已处理过的key）
+    ' dictIntersectCoach = dictInAllKeys ∩ dictOutKeys → Coach 专用，不管入仓 AB 列
+    Set dictIntersect = CreateObject("Scripting.Dictionary")
+    Set dictIntersectCoach = CreateObject("Scripting.Dictionary")
+    For Each keyVal In dictInAllKeys.Keys
+        If dictOutKeys.Exists(keyVal) Then
+            dictIntersectCoach.Add keyVal, CLng(dictInAllKeys(keyVal))
+            ' 出仓表的交集只有 AB 为空的
+            If dictInUnique.Exists(keyVal) Then
+                dictIntersect.Add keyVal, CLng(dictInUnique(keyVal))
+            End If
+        End If
+    Next keyVal
+    
+    ' ============================================================
+    ' 【核心处理1】出仓追踪表 wsTrack → 用全部入仓唯一key
+    ' ============================================================
+    For Each keyVal In dictInUnique.Keys
+        Dim srcRowIn As Long
+        srcRowIn = CLng(dictInUnique(keyVal))   ' 该key在入仓表首次出现的行号
+        
+        ' 读取入仓表 srcRowIn 行的所有字段（自动识别合并单元格）
+        AnyMergeFlag = False
+        vB = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "B"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vC = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "C"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vD = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "D"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vE = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "E"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vF = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "F"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vG = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "G"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vH = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "H"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vI = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "I"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vJ = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "J"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vX = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "X"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vW = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "W"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vAA = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "AA"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        
+        ' 组装警告
+        warnText = ""
+        If dictInRawCnt(keyVal) > 1 Then warnText = warnText & WarnMsgDup
+        If AnyMergeFlag Then
+            If warnText <> "" Then warnText = warnText & " | "
+            warnText = warnText & WarnMsgMerge
+        End If
+        
+        ' 归一化查找出仓表
+        Dim rowTrack As Long
+        rowTrack = FindRowNormalized(wsTrack, "A", keyVal)
+        
+        If rowTrack > 0 Then
+            ' ===== 更新分支（AB列为空的待处理数据 → 不管跨月与否都更新出仓） =====
+            wsTrack.Cells(rowTrack, "B").Value = vB
+            wsTrack.Cells(rowTrack, "C").Value = vC
+            wsTrack.Cells(rowTrack, "D").Value = vD
+            wsTrack.Cells(rowTrack, "E").Value = vE
+            wsTrack.Cells(rowTrack, "F").Value = vF
+            wsTrack.Cells(rowTrack, "G").Value = vG
+            wsTrack.Cells(rowTrack, "H").Value = vH
+            wsTrack.Cells(rowTrack, "I").Value = vI
+            wsTrack.Cells(rowTrack, "J").Value = vJ
+            concatV = CStr(wsTrack.Cells(rowTrack, "J").Value) & "~" & CStr(wsTrack.Cells(rowTrack, "K").Value)
+            wsTrack.Cells(rowTrack, "V").Value = concatV
+            wsTrack.Cells(rowTrack, "X").Value = warnText
+            wsTrack.Rows(rowTrack).WrapText = False
+            cntTrackUpdate = cntTrackUpdate + 1
+        Else
+            ' ===== 新增分支 =====
+            lastR = wsTrack.Cells(wsTrack.Rows.Count, "A").End(xlUp).Row + 1
+            wsTrack.Cells(lastR, "A").Value = keyVal
+            wsTrack.Cells(lastR, "B").Value = vB
+            wsTrack.Cells(lastR, "C").Value = vC
+            wsTrack.Cells(lastR, "D").Value = vD
+            wsTrack.Cells(lastR, "E").Value = vE
+            wsTrack.Cells(lastR, "F").Value = vF
+            wsTrack.Cells(lastR, "G").Value = vG
+            wsTrack.Cells(lastR, "H").Value = vH
+            wsTrack.Cells(lastR, "I").Value = vI
+            wsTrack.Cells(lastR, "J").Value = vJ
+            concatV = CStr(wsTrack.Cells(lastR, "J").Value) & "~" & CStr(wsTrack.Cells(lastR, "K").Value)
+            wsTrack.Cells(lastR, "V").Value = concatV
+            wsTrack.Cells(lastR, "X").Value = warnText
+            wsTrack.Rows(lastR).WrapText = False
+            cntTrackAdd = cntTrackAdd + 1
+        End If
+    Next keyVal
+    
+    ' ============================================================
+    ' 【核心处理2】Coach ADC wsADC → 用 dictIntersectCoach（不管入仓AB列）
+    ' ============================================================
+    For Each keyVal In dictIntersectCoach.Keys
+        Dim srcRowIn2 As Long
+        srcRowIn2 = CLng(dictIntersectCoach(keyVal))   ' 入仓首次出现行号（从 Coach 专用字典拿）
+        
+        ' 读取入仓字段
+        AnyMergeFlag = False
+        vB = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "B"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vC = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "C"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vD = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "D"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vE = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "E"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vF = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "F"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vH = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "H"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vX = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "X"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vW = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "W"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vAA = GetMergedCellValue(wsTrackIn.Cells(srcRowIn2, "AA"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        inLNV = wsTrackIn.Cells(srcRowIn2, "Y").Value   ' 入仓LN号（Y列）
+        
+        ' 组装警告
+        warnText = ""
+        If dictInRawCnt(keyVal) > 1 Then warnText = warnText & WarnMsgDup
+        If AnyMergeFlag Then
+            If warnText <> "" Then warnText = warnText & " | "
+            warnText = warnText & WarnMsgMerge
+        End If
+        
+        ' 查找出仓表里的对应行（用于取V列值）
+        Dim rowTrack4ADC As Long
+        rowTrack4ADC = FindRowNormalized(wsTrack, "A", keyVal)
+        
+        ' 查找ADC表所有同key行
+        Set colDupRows = FindAllRowsNormalized(wsADC, "B", keyVal)
+        
+        If colDupRows.Count > 0 Then
+            ' ===== 更新所有同key行 =====
+            For Each dupRow In colDupRows
+                Dim rowADC As Long
+                rowADC = CLng(dupRow)
+                
+                ' ---------- 【第1步】写入前先读旧值快照 ----------
+                oldG = wsADC.Cells(rowADC, "G").Value
+                oldI = wsADC.Cells(rowADC, "I").Value
+                oldJ = wsADC.Cells(rowADC, "J").Value
+                oldK = wsADC.Cells(rowADC, "K").Value
+                oldL = wsADC.Cells(rowADC, "L").Value
+                oldM = wsADC.Cells(rowADC, "M").Value
+                oldN = wsADC.Cells(rowADC, "N").Value
+                oldAE = wsADC.Cells(rowADC, "AE").Value
+                oldAF = wsADC.Cells(rowADC, "AF").Value
+                oldAI = wsADC.Cells(rowADC, "AI").Value
+                
+                oldLogCount = colChangeLog.Count   ' 记录当前日志条数，后面判断是否新增了变更
+                
+                ' ---------- 【第2步】执行写入（原有逻辑不变） ----------
+                wsADC.Cells(rowADC, "G").Value = vX
+                wsADC.Cells(rowADC, "I").Value = vW
+                wsADC.Cells(rowADC, "J").Value = vF
+                wsADC.Cells(rowADC, "K").Value = vD
+                wsADC.Cells(rowADC, "L").Value = vC
+                wsADC.Cells(rowADC, "M").Value = vH
+                wsADC.Cells(rowADC, "N").Value = vE
+                
+                ' AE列：入仓Y列（LN号）
+                wsADC.Cells(rowADC, "AE").Value = inLNV
+                
+                ' AF：~后面有内容，则不更新AF
+                If rowTrack4ADC > 0 Then
+                    afCellText = CStr(wsADC.Cells(rowADC, "AF").Value)
+                    posTilde = InStr(afCellText, "~")
+                    tildeRightPart = ""
+                    If posTilde > 0 Then tildeRightPart = Trim(Mid(afCellText, posTilde + 1))
+                    If Not (posTilde > 0 And tildeRightPart <> "") Then
+                        trackVVal = wsTrack.Cells(rowTrack4ADC, "V").Value
+                        wsADC.Cells(rowADC, "AF").Value = trackVVal
+                    End If
+                End If
+                
+                ' AI列（warnText）
+                wsADC.Cells(rowADC, "AI").Value = warnText
+                wsADC.Rows(rowADC).WrapText = False
+                
+                ' S/U/W/Y：空才写（原有保护逻辑，保留）
+                oldS = wsADC.Cells(rowADC, "S").Value
+                oldU = wsADC.Cells(rowADC, "U").Value
+                oldW = wsADC.Cells(rowADC, "W").Value
+                oldY = wsADC.Cells(rowADC, "Y").Value
+                If IsEmpty(wsADC.Cells(rowADC, "S").Value) Then wsADC.Cells(rowADC, "S").Value = vAA
+                If IsEmpty(wsADC.Cells(rowADC, "U").Value) Then
+                    If IsDate(wsADC.Cells(rowADC, "S").Value) Then
+                        wsADC.Cells(rowADC, "U").Value = CDate(wsADC.Cells(rowADC, "S").Value) + 2
+                    End If
+                End If
+                If IsEmpty(wsADC.Cells(rowADC, "W").Value) Then
+                    If IsDate(wsADC.Cells(rowADC, "U").Value) Then
+                        wsADC.Cells(rowADC, "W").Value = CDate(wsADC.Cells(rowADC, "U").Value) + 1
+                    End If
+                End If
+                If IsEmpty(wsADC.Cells(rowADC, "Y").Value) Then
+                    If IsDate(wsADC.Cells(rowADC, "W").Value) Then
+                        wsADC.Cells(rowADC, "Y").Value = wsADC.Cells(rowADC, "W").Value
+                    End If
+                End If
+                
+                ' 固定值字段（无条件写入，和原值相同则 LogFieldChange 不会记变更）
+                oldC = wsADC.Cells(rowADC, "C").Value
+                oldD = wsADC.Cells(rowADC, "D").Value
+                oldE = wsADC.Cells(rowADC, "E").Value
+                oldF = wsADC.Cells(rowADC, "F").Value
+                oldH = wsADC.Cells(rowADC, "H").Value
+                oldO = wsADC.Cells(rowADC, "O").Value
+                wsADC.Cells(rowADC, "C").Value = "马士基供应链管理（广东）有限公司"
+                wsADC.Cells(rowADC, "D").Value = "CN01"
+                wsADC.Cells(rowADC, "E").Value = "上海市外高桥保税物流园区申非路199号KE2-4B仓库4-6-8-10号平台"
+                wsADC.Cells(rowADC, "F").Value = "中国深圳市南山区临海大道53号前海湾保税港区2号仓"
+                wsADC.Cells(rowADC, "H").Value = "香港"
+                wsADC.Cells(rowADC, "O").Value = "Truck"
+                
+                ' ---------- 【第3步】比对新旧值 → 记录变更到 colChangeLog ----------
+                LogFieldChange "ADC", rowADC, keyVal, "G", "入仓X", oldG, wsADC.Cells(rowADC, "G").Value
+                LogFieldChange "ADC", rowADC, keyVal, "I", "入仓W", oldI, wsADC.Cells(rowADC, "I").Value
+                LogFieldChange "ADC", rowADC, keyVal, "J", "入仓F", oldJ, wsADC.Cells(rowADC, "J").Value
+                LogFieldChange "ADC", rowADC, keyVal, "K", "入仓D", oldK, wsADC.Cells(rowADC, "K").Value
+                LogFieldChange "ADC", rowADC, keyVal, "L", "入仓C", oldL, wsADC.Cells(rowADC, "L").Value
+                LogFieldChange "ADC", rowADC, keyVal, "M", "入仓H", oldM, wsADC.Cells(rowADC, "M").Value
+                LogFieldChange "ADC", rowADC, keyVal, "N", "入仓E", oldN, wsADC.Cells(rowADC, "N").Value
+                LogFieldChange "ADC", rowADC, keyVal, "AE", "LN号", oldAE, wsADC.Cells(rowADC, "AE").Value
+                LogFieldChange "ADC", rowADC, keyVal, "AF", "出仓V", oldAF, wsADC.Cells(rowADC, "AF").Value
+                LogFieldChange "ADC", rowADC, keyVal, "AI", "警告标记", oldAI, wsADC.Cells(rowADC, "AI").Value
+                LogFieldChange "ADC", rowADC, keyVal, "S", "日期S", oldS, wsADC.Cells(rowADC, "S").Value
+                LogFieldChange "ADC", rowADC, keyVal, "U", "日期U", oldU, wsADC.Cells(rowADC, "U").Value
+                LogFieldChange "ADC", rowADC, keyVal, "W", "日期W", oldW, wsADC.Cells(rowADC, "W").Value
+                LogFieldChange "ADC", rowADC, keyVal, "Y", "日期Y", oldY, wsADC.Cells(rowADC, "Y").Value
+                LogFieldChange "ADC", rowADC, keyVal, "C", "公司", oldC, wsADC.Cells(rowADC, "C").Value
+                LogFieldChange "ADC", rowADC, keyVal, "D", "代码D", oldD, wsADC.Cells(rowADC, "D").Value
+                LogFieldChange "ADC", rowADC, keyVal, "E", "地址E", oldE, wsADC.Cells(rowADC, "E").Value
+                LogFieldChange "ADC", rowADC, keyVal, "F", "地址F", oldF, wsADC.Cells(rowADC, "F").Value
+                LogFieldChange "ADC", rowADC, keyVal, "H", "目的地", oldH, wsADC.Cells(rowADC, "H").Value
+                LogFieldChange "ADC", rowADC, keyVal, "O", "运输方式", oldO, wsADC.Cells(rowADC, "O").Value
+                
+                ' ---------- 【第4步】真有变更才写 AG 标记 + 计数 ----------
+                If colChangeLog.Count > oldLogCount Then
+                    wsADC.Cells(rowADC, "AG").Value = "更新于 " & Format(Now(), "yyyy-mm-dd hh:mm") & _
+                                                     " (变更" & (colChangeLog.Count - oldLogCount) & "项)"
+                    wsADC.Cells(rowADC, "AG").Font.Color = RGB(0, 100, 0)
+                    cntADCUpdate = cntADCUpdate + 1
+                End If
+                ' 如果 colChangeLog.Count = oldLogCount：该行实际没任何变化，AG列保持空，不计入 cntADCUpdate
+                
+            Next dupRow
+            
+            ' 如果ADC自身有多条同key，把第2条起标红 + 日志
+            If colDupRows.Count > 1 Then
+                Dim firstRow As Boolean
+                firstRow = True
+                For Each dupRow In colDupRows
+                    rowADC = CLng(dupRow)
+                    If Not firstRow Then
+                        wsADC.Cells(rowADC, "B").Interior.Color = RGB(255, 150, 150)   ' 浅红
+                        cntADCDupMarked = cntADCDupMarked + 1
+                        ' 写日志（后处理统一写）
+                    End If
+                    firstRow = False
+                Next dupRow
+            End If
+        Else
+            ' ===== ADC 不存在 → 新增一行 =====
+            ' 但key不在出入仓交集中时不应走到这里（dictIntersect已过滤）
+            ' 这里做个安全兜底：dictIntersect里的key一定在出仓存在
+            lastR = wsADC.Cells(wsADC.Rows.Count, "B").End(xlUp).Row + 1
+            wsADC.Cells(lastR, "B").Value = keyVal
+            wsADC.Cells(lastR, "G").Value = vX
+            wsADC.Cells(lastR, "I").Value = vW
+            wsADC.Cells(lastR, "J").Value = vF
+            wsADC.Cells(lastR, "K").Value = vD
+            wsADC.Cells(lastR, "L").Value = vC
+            wsADC.Cells(lastR, "M").Value = vH
+            wsADC.Cells(lastR, "N").Value = vE
+            wsADC.Cells(lastR, "S").Value = vAA
+            wsADC.Cells(lastR, "AE").Value = inLNV
+            
+            ' 新增行 AF 直接写出仓V列（新行是空）
+            If rowTrack4ADC > 0 Then
+                trackVVal = wsTrack.Cells(rowTrack4ADC, "V").Value
+                wsADC.Cells(lastR, "AF").Value = trackVVal
+            End If
+            
+            ' 新增行 S/U/W/Y 直接写
+            If IsDate(wsADC.Cells(lastR, "S").Value) Then
+                dtS = CDate(wsADC.Cells(lastR, "S").Value)
+                wsADC.Cells(lastR, "U").Value = dtS + 2
+            End If
+            If IsDate(wsADC.Cells(lastR, "U").Value) Then
+                wsADC.Cells(lastR, "W").Value = CDate(wsADC.Cells(lastR, "U").Value) + 1
+                wsADC.Cells(lastR, "Y").Value = wsADC.Cells(lastR, "W").Value
+            End If
+            If IsDate(wsADC.Cells(lastR, "X").Value) Then
+                dtX = CDate(wsADC.Cells(lastR, "X").Value)
+                wsADC.Cells(lastR, "Y").Value = dtX
+            End If
+            
+            wsADC.Cells(lastR, "C").Value = "马士基供应链管理（广东）有限公司"
+            wsADC.Cells(lastR, "D").Value = "CN01"
+            wsADC.Cells(lastR, "E").Value = "上海市外高桥保税物流园区申非路199号KE2-4B仓库4-6-8-10号平台"
+            wsADC.Cells(lastR, "F").Value = "中国深圳市南山区临海大道53号前海湾保税港区2号仓"
+            wsADC.Cells(lastR, "H").Value = "香港"
+            wsADC.Cells(lastR, "O").Value = "Truck"
+            wsADC.Cells(lastR, "AI").Value = warnText
+            wsADC.Rows(lastR).WrapText = False
+            
+            ' AG列：新增标记（区分绿色更新 → 蓝色新增）
+            wsADC.Cells(lastR, "AG").Value = "新增于 " & Format(Now(), "yyyy-mm-dd hh:mm")
+            wsADC.Cells(lastR, "AG").Font.Color = RGB(0, 0, 150)   ' 深蓝色表示新增
+            
+            cntADCAdd = cntADCAdd + 1
+        End If
+    Next keyVal
+    
+    ' ============================================================
+    ' 【核心处理3】Coach OutHK wsOutHK → 用 dictIntersectCoach（不管入仓AB列）
+    ' ============================================================
+    For Each keyVal In dictIntersectCoach.Keys
+        Dim srcRowIn3 As Long
+        srcRowIn3 = CLng(dictIntersectCoach(keyVal))   ' 入仓首次出现行号（从 Coach 专用字典拿）
+        
+        ' 读取入仓字段
+        vX = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "X"), tmpIsMerge)
+        vW = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "W"), tmpIsMerge)
+        vF = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "F"), tmpIsMerge)
+        vD = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "D"), tmpIsMerge)
+        vC = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "C"), tmpIsMerge)
+        vH = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "H"), tmpIsMerge)
+        vE = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "E"), tmpIsMerge)
+        vJ = GetMergedCellValue(wsTrackIn.Cells(srcRowIn3, "J"), tmpIsMerge)
+        inLNV = wsTrackIn.Cells(srcRowIn3, "Y").Value   ' 入仓LN号
+        
+        ' 读取出仓表里的对应行（用于取K列、V列、以及验证出仓的LN号）
+        Dim rowTrack4HK As Long
+        rowTrack4HK = FindRowNormalized(wsTrack, "A", keyVal)
+        
+        ' 【修复3/5】LN号一致性校验：出入仓LN号是否一致
+        Dim lnsMatch As Boolean
+        lnsMatch = False
+        outLNV = ""
+        If rowTrack4HK > 0 Then
+            outLNV = wsTrack.Cells(rowTrack4HK, "Y").Value   ' 出仓表Y列的LN号（按实际列调整）
+            ' 如果出仓表没有Y列的LN号，改用AE列或其他——这里按实际业务调整
+            If IsEmpty(outLNV) Or outLNV = "" Then
+                outLNV = wsTrack.Cells(rowTrack4HK, "AE").Value   ' 兜底
+            End If
+            ' 对比入仓和出仓的LN号（都转字符串再比，兼容数字vs文本）
+            If CStr(inLNV) = CStr(outLNV) Then lnsMatch = True
+        End If
+        
+        ' 读ADC里的AE列（OutHK的BB列来源）
+        Dim rowADC4HK As Long
+        rowADC4HK = FindRowNormalized(wsADC, "B", keyVal)
+        
+        ' OutHK 归一化查找
+        Dim rowHK As Long
+        rowHK = FindRowNormalized(wsOutHK, "D", keyVal)
+        
+        rawText = CStr(vJ)
+        cutText = TrimLastLetter(rawText)
+        
+        If rowHK > 0 Then
+            ' ===== 更新分支 =====
+            
+            ' ---------- 【第1步】写入前先读旧值快照 ----------
+            oldB = wsOutHK.Cells(rowHK, "B").Value
+            oldH = wsOutHK.Cells(rowHK, "H").Value
+            oldJ = wsOutHK.Cells(rowHK, "J").Value
+            oldK = wsOutHK.Cells(rowHK, "K").Value
+            oldL = wsOutHK.Cells(rowHK, "L").Value
+            oldM = wsOutHK.Cells(rowHK, "M").Value
+            oldN = wsOutHK.Cells(rowHK, "N").Value
+            oldO = wsOutHK.Cells(rowHK, "O").Value
+            oldT = wsOutHK.Cells(rowHK, "T").Value
+            oldBB = wsOutHK.Cells(rowHK, "BB").Value
+            oldU = wsOutHK.Cells(rowHK, "U").Value
+            oldC = wsOutHK.Cells(rowHK, "C").Value
+            oldBC = wsOutHK.Cells(rowHK, "BC").Value
+            oldE = wsOutHK.Cells(rowHK, "E").Value
+            oldF2 = wsOutHK.Cells(rowHK, "F").Value
+            oldG = wsOutHK.Cells(rowHK, "G").Value
+            oldI = wsOutHK.Cells(rowHK, "I").Value
+            oldP = wsOutHK.Cells(rowHK, "P").Value
+            oldBG = wsOutHK.Cells(rowHK, "BG").Value
+            
+            oldLogCountHK = colChangeLog.Count
+            
+            ' ---------- 【第2步】执行写入（原有逻辑不变） ----------
+            wsOutHK.Cells(rowHK, "B").Value = cutText
+            wsOutHK.Cells(rowHK, "H").Value = vX
+            wsOutHK.Cells(rowHK, "J").Value = vW
+            wsOutHK.Cells(rowHK, "K").Value = vF
+            wsOutHK.Cells(rowHK, "L").Value = vD
+            wsOutHK.Cells(rowHK, "M").Value = vC
+            wsOutHK.Cells(rowHK, "N").Value = vH
+            wsOutHK.Cells(rowHK, "O").Value = vE
+            
+            ' T列：空才写，且出入仓LN号一致才写
+            If IsEmpty(wsOutHK.Cells(rowHK, "T").Value) And lnsMatch Then
+                wsOutHK.Cells(rowHK, "T").Value = 1
+            End If
+            
+            ' BB列(LN号)和U列：出入仓LN号一致才写
+            If rowADC4HK > 0 And lnsMatch Then
+                aeVal = wsADC.Cells(rowADC4HK, "AE").Value
+                wsOutHK.Cells(rowHK, "BB").Value = aeVal
+                If IsEmpty(wsOutHK.Cells(rowHK, "U").Value) Then
+                    If IsNumeric(aeVal) Then
+                        Select Case aeVal
+                            Case Is <= 6:    wsOutHK.Cells(rowHK, "U").Value = ""
+                            Case 7 To 20:    wsOutHK.Cells(rowHK, "U").Value = 1
+                            Case 21 To 34:   wsOutHK.Cells(rowHK, "U").Value = 2
+                            Case 35 To 48:   wsOutHK.Cells(rowHK, "U").Value = 3
+                            Case Else:       wsOutHK.Cells(rowHK, "U").Value = ""
+                        End Select
+                    Else
+                        wsOutHK.Cells(rowHK, "U").Value = ""
+                    End If
+                End If
+            End If
+            
+            ' C列和BC列
+            If rowTrack4HK > 0 Then
+                trackKVal = wsTrack.Cells(rowTrack4HK, "K").Value
+                trackVVal = wsTrack.Cells(rowTrack4HK, "V").Value
+                rawK = CStr(trackKVal)
+                cutK = TrimLastLetter(rawK)
+                If IsEmpty(wsOutHK.Cells(rowHK, "C").Value) Then
+                    wsOutHK.Cells(rowHK, "C").Value = cutK
+                End If
+                bcCellText = CStr(wsOutHK.Cells(rowHK, "BC").Value)
+                posTilde = InStr(bcCellText, "~")
+                tildeRightPart = ""
+                If posTilde > 0 Then tildeRightPart = Trim(Mid(bcCellText, posTilde + 1))
+                If Not (posTilde > 0 And tildeRightPart <> "") Then
+                    wsOutHK.Cells(rowHK, "BC").Value = trackVVal
+                End If
+            End If
+            
+            ' 固定值 + warnText
+            wsOutHK.Cells(rowHK, "E").Value = "马士基供应链管理（广东）有限公司"
+            wsOutHK.Cells(rowHK, "F").Value = "CN01"
+            wsOutHK.Cells(rowHK, "G").Value = "ADC"
+            wsOutHK.Cells(rowHK, "I").Value = "香港"
+            wsOutHK.Cells(rowHK, "P").Value = "Truck"
+            wsOutHK.Cells(rowHK, "BG").Value = warnText
+            wsOutHK.Rows(rowHK).WrapText = False
+            
+            ' ---------- 【第3步】比对新旧值 → 记录变更 ----------
+            LogFieldChange "OutHK", rowHK, keyVal, "B", "入仓J(去尾)", oldB, wsOutHK.Cells(rowHK, "B").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "H", "入仓X", oldH, wsOutHK.Cells(rowHK, "H").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "J", "入仓W", oldJ, wsOutHK.Cells(rowHK, "J").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "K", "入仓F", oldK, wsOutHK.Cells(rowHK, "K").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "L", "入仓D", oldL, wsOutHK.Cells(rowHK, "L").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "M", "入仓C", oldM, wsOutHK.Cells(rowHK, "M").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "N", "入仓H", oldN, wsOutHK.Cells(rowHK, "N").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "O", "入仓E", oldO, wsOutHK.Cells(rowHK, "O").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "T", "次数", oldT, wsOutHK.Cells(rowHK, "T").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "BB", "LN号", oldBB, wsOutHK.Cells(rowHK, "BB").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "U", "分区", oldU, wsOutHK.Cells(rowHK, "U").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "C", "入仓K(去尾)", oldC, wsOutHK.Cells(rowHK, "C").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "BC", "出仓V", oldBC, wsOutHK.Cells(rowHK, "BC").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "E", "公司", oldE, wsOutHK.Cells(rowHK, "E").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "F", "代码F", oldF2, wsOutHK.Cells(rowHK, "F").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "G", "来源", oldG, wsOutHK.Cells(rowHK, "G").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "I", "目的地", oldI, wsOutHK.Cells(rowHK, "I").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "P", "运输方式", oldP, wsOutHK.Cells(rowHK, "P").Value
+            LogFieldChange "OutHK", rowHK, keyVal, "BG", "警告标记", oldBG, wsOutHK.Cells(rowHK, "BG").Value
+            
+            ' ---------- 【第4步】真有变更才写 BD 标记 + 计数 ----------
+            If colChangeLog.Count > oldLogCountHK Then
+                Dim updateInfoHK2 As String
+                updateInfoHK2 = "更新于 " & Format(Now(), "yyyy-mm-dd hh:mm") & _
+                                " (变更" & (colChangeLog.Count - oldLogCountHK) & "项)"
+                If Not lnsMatch Then
+                    updateInfoHK2 = updateInfoHK2 & " 【LN号不一致，BB/U未更新】"
+                End If
+                wsOutHK.Cells(rowHK, "BD").Value = updateInfoHK2
+                wsOutHK.Cells(rowHK, "BD").Font.Color = RGB(0, 100, 0)
+                cntHKUpdate = cntHKUpdate + 1
+            End If
+            ' 没变更 → BD列保持空，不计入 cntHKUpdate
+        Else
+            ' ===== OutHK 不存在 → 新增 =====
+            lastR = wsOutHK.Cells(wsOutHK.Rows.Count, "D").End(xlUp).Row + 1
+            wsOutHK.Cells(lastR, "D").Value = keyVal
+            wsOutHK.Cells(lastR, "B").Value = cutText
+            wsOutHK.Cells(lastR, "H").Value = vX
+            wsOutHK.Cells(lastR, "J").Value = vW
+            wsOutHK.Cells(lastR, "K").Value = vF
+            wsOutHK.Cells(lastR, "L").Value = vD
+            wsOutHK.Cells(lastR, "M").Value = vC
+            wsOutHK.Cells(lastR, "N").Value = vH
+            wsOutHK.Cells(lastR, "O").Value = vE
+            
+            ' 新增行：T=1、BB/U、C、BC都直接写
+            wsOutHK.Cells(lastR, "T").Value = 1   ' 新增行T默认1
+            
+            If rowADC4HK > 0 Then
+                aeVal = wsADC.Cells(rowADC4HK, "AE").Value
+                wsOutHK.Cells(lastR, "BB").Value = aeVal
+                
+                If IsNumeric(aeVal) Then
+                    Select Case aeVal
+                        Case Is <= 6:    wsOutHK.Cells(lastR, "U").Value = ""
+                        Case 7 To 20:    wsOutHK.Cells(lastR, "U").Value = 1
+                        Case 21 To 34:   wsOutHK.Cells(lastR, "U").Value = 2
+                        Case 35 To 48:   wsOutHK.Cells(lastR, "U").Value = 3
+                        Case Else:       wsOutHK.Cells(lastR, "U").Value = ""
+                    End Select
+                Else
+                    wsOutHK.Cells(lastR, "U").Value = ""
+                End If
+            Else
+                wsOutHK.Cells(lastR, "BB").Value = ""
+                wsOutHK.Cells(lastR, "U").Value = ""
+            End If
+            
+            If rowTrack4HK > 0 Then
+                trackKVal = wsTrack.Cells(rowTrack4HK, "K").Value
+                trackVVal = wsTrack.Cells(rowTrack4HK, "V").Value
+                rawK = CStr(trackKVal)
+                cutK = TrimLastLetter(rawK)
+                wsOutHK.Cells(lastR, "C").Value = cutK
+                wsOutHK.Cells(lastR, "BC").Value = trackVVal
+            End If
+            
+            wsOutHK.Cells(lastR, "E").Value = "马士基供应链管理（广东）有限公司"
+            wsOutHK.Cells(lastR, "F").Value = "CN01"
+            wsOutHK.Cells(lastR, "G").Value = "ADC"
+            wsOutHK.Cells(lastR, "I").Value = "香港"
+            wsOutHK.Cells(lastR, "P").Value = "Truck"
+            wsOutHK.Cells(lastR, "BG").Value = warnText
+            
+            ' BD列：OutHK 新增标记（区分绿色更新 → 蓝色新增）
+            wsOutHK.Cells(lastR, "BD").Value = "新增于 " & Format(Now(), "yyyy-mm-dd hh:mm")
+            wsOutHK.Cells(lastR, "BD").Font.Color = RGB(0, 0, 150)   ' 深蓝色表示新增
+            
+            wsOutHK.Rows(lastR).WrapText = False
+            cntHKAdd = cntHKAdd + 1
+        End If
+    Next keyVal
+    
+    ' ============================================================
+    ' 【后处理】创建日志表（新增在 Coach 文件里）
+    ' ============================================================
+    On Error Resume Next
+    Set wsLog = wbCoach.Sheets("重复值日志")
+    On Error GoTo ErrCatch
+    
+    If wsLog Is Nothing Then
+        Set wsLog = wbCoach.Sheets.Add(After:=wbCoach.Sheets(wbCoach.Sheets.Count))
+        wsLog.Name = "重复值日志"
+    Else
+        wsLog.Cells.Clear
+    End If
+    
+    ' 写表头
+    wsLog.Cells(1, "A").Value = "类型"
+    wsLog.Cells(1, "B").Value = "主键"
+    wsLog.Cells(1, "C").Value = "出现行号"
+    wsLog.Cells(1, "D").Value = "说明"
+    wsLog.Rows(1).Font.Bold = True
+    
+    Dim logRow As Long
+    logRow = 2
+    
+    ' 1. 入仓表自身重复key记录
+    For Each keyVal In dictInRawCnt.Keys
+        If dictInRawCnt(keyVal) > 1 Then
+            wsLog.Cells(logRow, "A").Value = "入仓表自身重复"
+            wsLog.Cells(logRow, "B").Value = keyVal
+            wsLog.Cells(logRow, "C").Value = dictInRawCnt(keyVal) & " 次"
+            wsLog.Cells(logRow, "D").Value = "入仓表A列同key出现 " & dictInRawCnt(keyVal) & " 次，仅取首条处理"
+            logRow = logRow + 1
+        End If
+    Next keyVal
+    
+    ' 2. ADC表标红的重复key
+    ' 重新扫一遍ADC所有key，找出现次数>1的
+    Dim dictADCB As Object
+    Set dictADCB = CreateObject("Scripting.Dictionary")
+    lastRowADC = wsADC.Cells(wsADC.Rows.Count, "B").End(xlUp).Row
+    If lastRowADC >= 2 Then
+        Dim arrADCB As Variant
+        arrADCB = wsADC.Range("B2:B" & lastRowADC).Value
+        Dim arrADCRow As Collection
+        For r = 1 To UBound(arrADCB, 1)
+            keyVal = CleanTxt(CStr(arrADCB(r, 1)))
+            If keyVal <> "" Then
+                If Not dictADCB.Exists(keyVal) Then
+                    Set arrADCRow = New Collection
+                    arrADCRow.Add r + 1   ' Excel行号
+                    dictADCB.Add keyVal, arrADCRow
+                Else
+                    dictADCB(keyVal).Add r + 1
+                End If
+            End If
+        Next r
+    End If
+    
+    For Each keyVal In dictADCB.Keys
+        Set arrADCRow = dictADCB(keyVal)
+        If arrADCRow.Count > 1 Then
+            Dim rowList As String
+            rowList = ""
+            For r = 1 To arrADCRow.Count
+                If rowList <> "" Then rowList = rowList & ", "
+                rowList = rowList & arrADCRow(r)
+            Next r
+            wsLog.Cells(logRow, "A").Value = "ADC表B列重复（已标红）"
+            wsLog.Cells(logRow, "B").Value = keyVal
+            wsLog.Cells(logRow, "C").Value = rowList
+            wsLog.Cells(logRow, "D").Value = "保留第一行，其余已标红，请手动处理"
+            logRow = logRow + 1
+        End If
+    Next keyVal
+    
+    wsLog.Columns("A:D").AutoFit
+    
+    ' ============================================================
+    ' 【变更明细日志】Coach 文件里新建【变更明细日志】工作表
+    '   列出所有被修改过的字段：哪张表哪行哪列 从什么值→改成什么值
+    '   格式：tableName|rowNum|keyVal|colLetter(name)|oldS → newS
+    ' ============================================================
+    If colChangeLog.Count > 0 Then
+        Dim wsChangeLog As Worksheet
+        On Error Resume Next
+        Set wsChangeLog = wbCoach.Sheets("变更明细日志")
+        On Error GoTo ErrCatch
+        
+        If wsChangeLog Is Nothing Then
+            Set wsChangeLog = wbCoach.Sheets.Add(After:=wbCoach.Sheets(wbCoach.Sheets.Count))
+            wsChangeLog.Name = "变更明细日志"
+        Else
+            wsChangeLog.Cells.Clear
+        End If
+        
+        ' 写表头
+        wsChangeLog.Cells(1, "A").Value = "表名"
+        wsChangeLog.Cells(1, "B").Value = "行号"
+        wsChangeLog.Cells(1, "C").Value = "主键"
+        wsChangeLog.Cells(1, "D").Value = "列(字段名)"
+        wsChangeLog.Cells(1, "E").Value = "旧值 → 新值"
+        wsChangeLog.Rows(1).Font.Bold = True
+        
+        Dim clRow As Long
+        clRow = 2
+        
+        ' 按"表名 + 行号 + 主键"分组显示，让同一行的变更聚在一起
+        Dim lastGroupKey As String
+        lastGroupKey = ""
+        
+        For Each changeItem In colChangeLog
+            ' changeItem 格式: "ADC|5|LN001|G(入仓X)|(空) → 123"
+            Dim parts() As String
+            parts = Split(CStr(changeItem), "|")   ' Split 用 | 分隔
+            
+            Dim tableName As String, rowNumStr As String, keyName As String
+            Dim colInfo As String, changeDetail As String
+            tableName = parts(0)
+            rowNumStr = parts(1)
+            keyName = parts(2)
+            colInfo = parts(3)
+            changeDetail = parts(4)
+            
+            ' 分组：每个新的"表名+行号+主键"开头空一行 + 加粗显示分组标题
+            Dim groupKey As String
+            groupKey = tableName & "|" & rowNumStr & "|" & keyName
+            If groupKey <> lastGroupKey Then
+                If lastGroupKey <> "" Then clRow = clRow + 1   ' 不同组之间空一行分隔
+                lastGroupKey = groupKey
+                wsChangeLog.Cells(clRow, "A").Value = tableName
+                wsChangeLog.Cells(clRow, "B").Value = CLng(rowNumStr)
+                wsChangeLog.Cells(clRow, "C").Value = keyName
+                wsChangeLog.Cells(clRow, "A:C").Font.Bold = True
+                clRow = clRow + 1
+            End If
+            
+            ' 写变更明细
+            wsChangeLog.Cells(clRow, "D").Value = colInfo
+            wsChangeLog.Cells(clRow, "E").Value = changeDetail
+            clRow = clRow + 1
+        Next changeItem
+        
+        wsChangeLog.Columns("A:E").AutoFit
+        wsChangeLog.Columns("E").ColumnWidth = 60   ' 旧→新 列宽一点，方便读
+    End If
+    
+    ' ============================================================
+    ' 【打时间戳】给本次处理过的入仓行 AB 列写入 Now()
+    '   成功跑完才打（在 CloseAll 之前），出错走 ErrCatch 不打
+    ' ============================================================
+    Dim rowToStamp As Variant
+    On Error Resume Next
+    For Each rowToStamp In arrRowsToStamp
+        wsTrackIn.Cells(CLng(rowToStamp), "AB").Value = Now()
+    Next rowToStamp
+    On Error GoTo ErrCatch
+    
+    ' ============================================================
+    ' 【收尾】保存、关闭、弹窗统计
+    ' ============================================================
+CloseAll:
+    On Error Resume Next
+    wbOut.Save
+    wbCoach.Save
+    wbIn.Save
+    wbIn.Close SaveChanges:=False
+    wbOut.Close
+    wbCoach.Close
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    
+    MsgBox "执行完成！" & vbCrLf & vbCrLf & _
+           "=== AB列处理时间戳机制 ===" & vbCrLf & _
+           "本次待处理新增key数（AB为空）：" & dictInUnique.Count & vbCrLf & _
+           "本次处理并已打时间戳的入仓行数：" & arrRowsToStamp.Count & vbCrLf & vbCrLf & _
+           "=== Coach 更新情况（快照比对）===" & vbCrLf & _
+           "ADC 真正有字段变更的行数：" & cntADCUpdate & " （完全没变的不计）" & vbCrLf & _
+           "ADC 新增行:" & cntADCAdd & vbCrLf & _
+           "OutHK 真正有字段变更的行数：" & cntHKUpdate & " （完全没变的不计）" & vbCrLf & _
+           "OutHK 新增行:" & cntHKAdd & vbCrLf & _
+           "本次字段变更总条数：" & colChangeLog.Count & vbCrLf & vbCrLf & _
+           "=== 出仓追踪表 ===" & vbCrLf & _
+           "更新:" & cntTrackUpdate & " | 新增:" & cntTrackAdd & vbCrLf & vbCrLf & _
+           "详情请查看 Coach 文件内的【重复值日志】和【变更明细日志】工作表", vbInformation + vbOKOnly
+    Exit Sub
+
+ErrCatch:
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    MsgBox "运行出错：" & Err.Description & vbCrLf & "错误号：" & Err.Number, vbCritical
+    On Error Resume Next
+    If Not wbIn Is Nothing Then wbIn.Close SaveChanges:=False
+    If Not wbOut Is Nothing Then wbOut.Close SaveChanges:=False
+    If Not wbCoach Is Nothing Then wbCoach.Close SaveChanges:=False
+End Sub
+
+
+' ============================================================
+' 简化版：只处理入仓 → 出仓（跳过 Coach ADC/OutHK）
+' 适用场景：只需要更新/新增出仓追踪表的数据，不需要同步到 Coach 模板
+' 修复的漏洞和完整版相同：Find归一化匹配、入仓去重、日志记录
+' ============================================================
+Private Sub MatchFill_TwoTablesOnly()
+    Dim strFile_Out As String, strFile_In As String
+    Dim wbOut As Workbook, wbIn As Workbook
+    Dim wsTrack As Worksheet, wsTrackIn As Worksheet
+    Dim lastRowIn As Long, keyVal As Variant, lastR As Long   ' Variant 才能被 For Each 遍历 Dictionary.Keys
+    Dim dictInUnique As Object, dictInRawCnt As Object
+    Dim arrInA() As Variant, i As Long
+    Dim srcRowIn As Long
+    Dim AnyMergeFlag As Boolean, tmpIsMerge As Boolean
+    Dim vB As Variant, vC As Variant, vD As Variant, vE As Variant, vF As Variant
+    Dim vG As Variant, vH As Variant, vI As Variant, vJ As Variant
+    Dim vX As Variant, vW As Variant, vAA As Variant
+    Dim warnText As String, concatV As String
+    Dim trackVVal As Variant
+    Dim rowTrack As Long
+    Dim initDir As String
+    Dim cntTrackUpdate As Long, cntTrackAdd As Long
+    Dim cntInDup As Long
+    
+    ' 日志表（写在出仓文件里）
+    Dim wsLog As Worksheet, logRow As Long
+    Dim wbLogTarget As Workbook
+    
+    Const WarnMsgDup As String = "警告：该主键在入仓表存在多条重复记录"
+    Const WarnMsgMerge As String = "【存在合并单元格取值】"
+    
+    ' ========== 弹窗选择两个工作簿 ==========
+    initDir = ThisWorkbook.Path
+    If initDir <> "" Then initDir = initDir & "\"
+    strFile_Out = PickExcelFile("【1/2】请选择出仓表（写入子表：提送货运输进度追踪）", initDir)
+    If strFile_Out = "" Then Exit Sub
+    strFile_In = PickExcelFile("【2/2】请选择入仓表（读取数据源：提送货运输进度追踪入）", initDir)
+    If strFile_In = "" Then Exit Sub
+    
+    Application.ScreenUpdating = False
+    Application.DisplayAlerts = False
+    Application.Calculation = xlCalculationManual
+    
+    On Error GoTo ErrCatch2
+    
+    Set wbOut = Workbooks.Open(fileName:=strFile_Out)
+    Set wbIn = Workbooks.Open(fileName:=strFile_In)
+    
+    '==== 工作表名称校验 ====
+    On Error Resume Next
+    Set wsTrack = wbOut.Sheets("提送货运输进度追踪")
+    Set wsTrackIn = wbIn.Sheets("提送货运输进度追踪入")
+    On Error GoTo ErrCatch2
+    
+    If wsTrack Is Nothing Then MsgBox "出仓文件缺少工作表：提送货运输进度追踪": GoTo CloseAll2
+    If wsTrackIn Is Nothing Then MsgBox "入仓文件缺少工作表：提送货运输进度追踪入": GoTo CloseAll2
+    
+    ' ============================================================
+    ' 【AB列处理时间戳机制】（替换了之前的"文件名跨月判断"）
+    '   入仓表 AB 列为空 → 未处理过 → 当前新增数据 → 本次运行
+    '   入仓表 AB 列有时间 → 上次已处理过 → 跳过
+    '   处理完后把本次处理过的入仓行 AB 列写入 Now()，下次自动跳过
+    '   这个机制天然解决跨月问题（详细注释见完整版 Sub 同位置）
+    ' ============================================================
+    
+    ' ============================================================
+    ' 【预处理层】入仓表去重（仅取AB列为空的待处理行）
+    ' ============================================================
+    lastRowIn = wsTrackIn.Cells(wsTrackIn.Rows.Count, "A").End(xlUp).Row
+    If lastRowIn < 2 Then
+        MsgBox "入仓表A列无数据！", vbExclamation
+        GoTo CloseAll2
+    End If
+    
+    Set dictInUnique = CreateObject("Scripting.Dictionary")
+    Set dictInRawCnt = CreateObject("Scripting.Dictionary")
+    
+    ' 同时读 A 列和 AB 列
+    Dim arrInA_AB2 As Variant
+    arrInA_AB2 = wsTrackIn.Range("A2:AB" & lastRowIn).Value
+    
+    Dim arrRowsToStamp2 As Collection
+    Set arrRowsToStamp2 = New Collection
+    
+    For i = 1 To UBound(arrInA_AB2, 1)
+        keyVal = CleanTxt(CStr(arrInA_AB2(i, 1)))
+        If keyVal <> "" And InStr(1, keyVal, "Loading", vbTextCompare) = 0 Then
+            ' AB 列（第28列）是否为空
+            Dim abVal2 As Variant
+            abVal2 = arrInA_AB2(i, 28)
+            If IsEmpty(abVal2) Or CStr(abVal2) = "" Then
+                ' AB 为空 → 待处理新增数据
+                If Not dictInUnique.Exists(keyVal) Then
+                    dictInUnique.Add keyVal, i + 1   ' 存首次出现的入仓行号
+                End If
+                dictInRawCnt(keyVal) = dictInRawCnt(keyVal) + 1
+                arrRowsToStamp2.Add i + 1   ' 记录本次要打时间戳的行号
+            End If
+        End If
+    Next i
+    
+    ' 如果没有待处理的新数据
+    If dictInUnique.Count = 0 Then
+        MsgBox "入仓表 AB 列全部已有处理时间，无待处理新数据。" & vbCrLf & _
+               "（如需强制重跑，手动清空入仓表对应行的 AB 列即可）", vbInformation
+        GoTo CloseAll2
+    End If
+    
+    ' 统计入仓自身重复key数
+    cntInDup = 0
+    For Each keyVal In dictInRawCnt.Keys
+        If dictInRawCnt(keyVal) > 1 Then cntInDup = cntInDup + 1
+    Next keyVal
+    
+    ' ============================================================
+    ' 【核心处理】出仓追踪表 wsTrack
+    ' ============================================================
+    For Each keyVal In dictInUnique.Keys
+        srcRowIn = CLng(dictInUnique(keyVal))
+        
+        ' 读取入仓字段（自动识别合并单元格）
+        AnyMergeFlag = False
+        vB = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "B"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vC = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "C"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vD = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "D"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vE = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "E"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vF = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "F"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vG = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "G"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vH = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "H"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vI = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "I"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vJ = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "J"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vX = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "X"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vW = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "W"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        vAA = GetMergedCellValue(wsTrackIn.Cells(srcRowIn, "AA"), tmpIsMerge): If tmpIsMerge Then AnyMergeFlag = True
+        
+        ' 组装警告
+        warnText = ""
+        If dictInRawCnt(keyVal) > 1 Then warnText = warnText & WarnMsgDup
+        If AnyMergeFlag Then
+            If warnText <> "" Then warnText = warnText & " | "
+            warnText = warnText & WarnMsgMerge
+        End If
+        
+        ' 归一化查找出仓表
+        rowTrack = FindRowNormalized(wsTrack, "A", keyVal)
+        
+        If rowTrack > 0 Then
+            ' ===== 更新分支（AB列为空的待处理数据 → 不管跨月与否都更新出仓） =====
+            wsTrack.Cells(rowTrack, "B").Value = vB
+            wsTrack.Cells(rowTrack, "C").Value = vC
+            wsTrack.Cells(rowTrack, "D").Value = vD
+            wsTrack.Cells(rowTrack, "E").Value = vE
+            wsTrack.Cells(rowTrack, "F").Value = vF
+            wsTrack.Cells(rowTrack, "G").Value = vG
+            wsTrack.Cells(rowTrack, "H").Value = vH
+            wsTrack.Cells(rowTrack, "I").Value = vI
+            wsTrack.Cells(rowTrack, "J").Value = vJ
+            concatV = CStr(wsTrack.Cells(rowTrack, "J").Value) & "~" & CStr(wsTrack.Cells(rowTrack, "K").Value)
+            wsTrack.Cells(rowTrack, "V").Value = concatV
+            wsTrack.Cells(rowTrack, "X").Value = warnText
+            wsTrack.Rows(rowTrack).WrapText = False
+            cntTrackUpdate = cntTrackUpdate + 1
+        Else
+            ' ===== 新增分支 =====
+            lastR = wsTrack.Cells(wsTrack.Rows.Count, "A").End(xlUp).Row + 1
+            wsTrack.Cells(lastR, "A").Value = keyVal
+            wsTrack.Cells(lastR, "B").Value = vB
+            wsTrack.Cells(lastR, "C").Value = vC
+            wsTrack.Cells(lastR, "D").Value = vD
+            wsTrack.Cells(lastR, "E").Value = vE
+            wsTrack.Cells(lastR, "F").Value = vF
+            wsTrack.Cells(lastR, "G").Value = vG
+            wsTrack.Cells(lastR, "H").Value = vH
+            wsTrack.Cells(lastR, "I").Value = vI
+            wsTrack.Cells(lastR, "J").Value = vJ
+            concatV = CStr(wsTrack.Cells(lastR, "J").Value) & "~" & CStr(wsTrack.Cells(lastR, "K").Value)
+            wsTrack.Cells(lastR, "V").Value = concatV
+            wsTrack.Cells(lastR, "X").Value = warnText
+            wsTrack.Rows(lastR).WrapText = False
+            cntTrackAdd = cntTrackAdd + 1
+        End If
+    Next keyVal
+    
+    ' ============================================================
+    ' 【后处理】日志表（写在出仓文件里）
+    ' ============================================================
+    Set wbLogTarget = wbOut   ' 日志写出仓文件里（对象赋值必须用 Set）
+    On Error Resume Next
+    Set wsLog = wbLogTarget.Sheets("重复值日志")
+    On Error GoTo ErrCatch2
+    
+    If wsLog Is Nothing Then
+        Set wsLog = wbLogTarget.Sheets.Add(After:=wbLogTarget.Sheets(wbLogTarget.Sheets.Count))
+        wsLog.Name = "重复值日志"
+    Else
+        wsLog.Cells.Clear
+    End If
+    
+    wsLog.Cells(1, "A").Value = "类型"
+    wsLog.Cells(1, "B").Value = "主键"
+    wsLog.Cells(1, "C").Value = "出现次数"
+    wsLog.Cells(1, "D").Value = "说明"
+    wsLog.Rows(1).Font.Bold = True
+    
+    logRow = 2
+    For Each keyVal In dictInRawCnt.Keys
+        If dictInRawCnt(keyVal) > 1 Then
+            wsLog.Cells(logRow, "A").Value = "入仓表自身重复"
+            wsLog.Cells(logRow, "B").Value = keyVal
+            wsLog.Cells(logRow, "C").Value = dictInRawCnt(keyVal) & " 次"
+            wsLog.Cells(logRow, "D").Value = "入仓表A列同key出现 " & dictInRawCnt(keyVal) & " 次，仅取首条处理"
+            logRow = logRow + 1
+        End If
+    Next keyVal
+    wsLog.Columns("A:D").AutoFit
+    
+    ' ============================================================
+    ' 【打时间戳】给本次处理过的入仓行 AB 列写入 Now()
+    ' ============================================================
+    Dim rowToStamp2 As Variant
+    On Error Resume Next
+    For Each rowToStamp2 In arrRowsToStamp2
+        wsTrackIn.Cells(CLng(rowToStamp2), "AB").Value = Now()
+    Next rowToStamp2
+    On Error GoTo ErrCatch2
+    
+    ' ============================================================
+    ' 【收尾】保存、关闭、弹窗
+    ' ============================================================
+CloseAll2:
+    On Error Resume Next
+    wbOut.Save
+    wbIn.Save
+    wbIn.Close SaveChanges:=False
+    wbOut.Close
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    
+    MsgBox "执行完成（两表简化版）！" & vbCrLf & vbCrLf & _
+           "=== AB列处理时间戳机制 ===" & vbCrLf & _
+           "本次待处理新增key数（AB为空）：" & dictInUnique.Count & vbCrLf & _
+           "本次处理并已打时间戳的入仓行数：" & arrRowsToStamp2.Count & vbCrLf & _
+           "（下次运行 AB 有时间的行将自动跳过）" & vbCrLf & vbCrLf & _
+           "=== 出仓追踪表 ===" & vbCrLf & _
+           "更新:" & cntTrackUpdate & " | 新增:" & cntTrackAdd & vbCrLf & vbCrLf & _
+           "详情请查看出仓文件内的【重复值日志】工作表", vbInformation + vbOKOnly
+    Exit Sub
+
+ErrCatch2:
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    Application.DisplayAlerts = True
+    MsgBox "运行出错：" & Err.Description & vbCrLf & "错误号：" & Err.Number, vbCritical
+    On Error Resume Next
+    If Not wbIn Is Nothing Then wbIn.Close SaveChanges:=False
+    If Not wbOut Is Nothing Then wbOut.Close SaveChanges:=False
+End Sub
+
+
+' ============================================================
+' 【启动器】统一入口：让用户选择完整版或简化版
+'   - 完整版（3表）：出仓 + 入仓 + Coach ADC/OutHK，需要选3个文件
+'   - 简化版（2表）：只出仓 + 入仓，Coach 自己手动更新
+'   在 Excel 宏对话框里选 MatchFill_Start 运行即可
+' ============================================================
+Sub MatchFill_Start()
+    Dim intChoice As VbMsgBoxResult
+    
+    ' 弹对话框让用户选择
+    intChoice = MsgBox("请选择本次运行的版本：" & vbCrLf & vbCrLf & _
+                       "【是】完整版（3表）" & vbCrLf & _
+                       "   选3个文件：出仓表 + 入仓表 + Coach模板" & vbCrLf & _
+                       "   自动同步 ADC / OutHK 两张表" & vbCrLf & vbCrLf & _
+                       "【否】简化版（2表）" & vbCrLf & _
+                       "   只选2个文件：出仓表 + 入仓表" & vbCrLf & _
+                       "   仅更新出仓追踪表，Coach 手动处理" & vbCrLf & vbCrLf & _
+                       "【取消】退出不运行", _
+                       vbYesNoCancel + vbQuestion + vbDefaultButton1, _
+                       "MatchFill 版本选择")
+    
+    Select Case intChoice
+        Case vbYes
+            ' 用户选"是" → 完整版
+            MatchFill_AllSourceColSupportMerge_FixErr9_v2
+        Case vbNo
+            ' 用户选"否" → 简化版
+            MatchFill_TwoTablesOnly
+        Case vbCancel
+            ' 用户选"取消" → 直接退出
+            Exit Sub
+    End Select
+End Sub
+
+
