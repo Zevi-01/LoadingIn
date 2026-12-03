@@ -97,10 +97,15 @@ if run_clicked:
             f.write(source.read() if hasattr(source, "read") else source.getvalue())
 
         try:
-            cars, total_q = run(input_file=tmp_in, output_file=tmp_out, log=False)
+            cars, total_q, over_limit = run(input_file=tmp_in, output_file=tmp_out, log=False)
         except Exception as e:
             st.error(f"运行失败: {e}")
             st.stop()
+
+    # ---- 超限警告 ----
+    if over_limit:
+        st.error(f"⚠ 发现 {len(over_limit)} 条 LN 卡板数 > {MAX_PLT}, 无法装车, 已从排车中排除:")
+        st.dataframe(pd.DataFrame(over_limit), use_container_width=True, hide_index=True)
 
     # ---- 展示 ----
     st.subheader("③ 排车结果")
