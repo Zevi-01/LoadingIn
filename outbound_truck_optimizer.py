@@ -294,12 +294,20 @@ def run(input_file="排车数据.xlsx", output_file="排车结果.xlsx", log=Tru
         print(f"\n读取LN数: {len(grouped)}")
 
     # 超限LN (单条>24卡板) 无法装车, 排除
-    over_limit = grouped[grouped["Plt Qty"] > MAX_PLT]
-    if not over_limit.empty:
+    over_limit_df = grouped[grouped["Plt Qty"] > MAX_PLT]
+    over_limit = []
+    for _, r in over_limit_df.iterrows():
+        over_limit.append({
+            "LN号": r["Loading"],
+            "客户": r["Booking Sequence"],
+            "Plt Qty": int(r["Plt Qty"]),
+            "超过": int(r["Plt Qty"] - MAX_PLT),
+        })
+    if over_limit:
         if log:
             print(f"\n⚠ 以下LN卡板数>{MAX_PLT}, 已排除:")
-            for _, r in over_limit.iterrows():
-                print(f"    {r['Loading']}  Plt={r['Plt Qty']}")
+            for o in over_limit:
+                print(f"    {o['LN号']}  Plt={o['Plt Qty']}  (超出{o['超过']})")
         grouped = grouped[grouped["Plt Qty"] <= MAX_PLT].reset_index(drop=True)
 
     lns = [{
@@ -393,7 +401,7 @@ def run(input_file="排车数据.xlsx", output_file="排车结果.xlsx", log=Tru
     if log:
         print(f"\n✓ 结果已保存: {output_file}")
 
-    return all_cars, cost_after
+    return all_cars, cost_after, over_limit
 
 
 if __name__ == "__main__":
